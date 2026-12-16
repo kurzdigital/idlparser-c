@@ -11,5 +11,10 @@ test: $(BIN)
 $(BIN): $(OBJECTS) idlparser.h
 	$(CC) -o $@ $(OBJECTS)
 
+check: test
+	$(CC) $(CFLAGS) -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-fno-omit-frame-pointer -o $@ check.c
+	./check
+
 clean:
-	rm -f *.o $(BIN)
+	rm -f *.o $(BIN) check
