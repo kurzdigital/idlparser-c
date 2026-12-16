@@ -45,6 +45,31 @@ void free_idl(struct IDL *idl) {
 	}
 }
 
+// strdup(), strndup() and memmem() are not part of C99 and glibc
+// hides them unless a feature macro is defined before the first
+// include, which a header library cannot ensure. Without a declaration,
+// the returned pointers are truncated to int.
+static char *idl_strndup(const char *s, size_t n) {
+	size_t len = 0;
+	for (; len < n && s[len]; ++len);
+	char *d = (char *) malloc(len + 1);
+	if (d) {
+		memcpy(d, s, len);
+		d[len] = 0;
+	}
+	return d;
+}
+
+static const char *idl_memmem(const char *s, size_t len, const char *n,
+		size_t nlen) {
+	for (; len >= nlen; ++s, --len) {
+		if (!memcmp(s, n, nlen)) {
+			return s;
+		}
+	}
+	return NULL;
+}
+
 static char *idl_dup_trim(const char *s) {
 	const char *trimmed = s + strspn(s, IDL_WHITE_SPACE);
 	const char *last = trimmed;
@@ -53,12 +78,16 @@ static char *idl_dup_trim(const char *s) {
 			last = p + 1;
 		}
 	}
-	return strndup(trimmed, last - trimmed);
+	return idl_strndup(trimmed, last - trimmed);
 }
 
-static void idl_add(IDL *idl, const char *key, const char *value) {
+static void idl_add(IDL *idl, unsigned int capacity, const char *key,
+		const char *value) {
+	if (idl->count >= capacity) {
+		return;
+	}
 	IDLElement *e = idl->elements + idl->count;
-	e->key = strdup(key);
+	e->key = idl_strndup(key, strlen(key));
 	e->value = idl_dup_trim(value);
 	++idl->count;
 }
@@ -114,7 +143,7 @@ static const char *idl_subtype(const char *s, const char *end,
 
 static const char *idl_find_iin(const char *s, const char *end,
 		unsigned int *size) {
-	const char *ansi = (char *) memmem(s, (end - s), "ANSI", 4);
+	const char *ansi = idl_memmem(s, end - s, "ANSI", 4);
 	if (!ansi) {
 		return NULL;
 	}
@@ -174,11 +203,15 @@ int parse_idl(IDL *idl, const char *s, unsigned int len) {
 		unsigned int size = 0;
 		const char *iin = idl_find_iin(s, end, &size);
 		if (iin) {
-			idl->iin = strndup(iin, size);
+			idl->iin = idl_strndup(iin, size);
 		}
 	}
 
-	idl->elements = (IDLElement *) calloc(len / 5, sizeof(IDLElement));
+	// A field needs at least 4 bytes ("DAAx") plus a separator, so there
+	// can be at most (len + 1) / 5 fields plus one subfile element.
+	// len / 4 + 1 covers that; idl_add() checks the capacity anyway.
+	unsigned int capacity = len / 4 + 1;
+	idl->elements = (IDLElement *) calloc(capacity, sizeof(IDLElement));
 	if (!idl->elements) {
 		free_idl(idl);
 		return 0;
@@ -187,11 +220,11 @@ int parse_idl(IDL *idl, const char *s, unsigned int len) {
 	// Check for sub file pattern.
 	{
 		const char *p = idl_skip(s, end, IDL_WHITE_SPACE);
-		if (*p == '@') {
+		if (p < end && *p == '@') {
 			char code[] = {0,0,0};
 			s = idl_subtype(p, end, &code);
 			if (*code) {
-				idl_add(idl, "DL", code);
+				idl_add(idl, capacity, "DL", code);
 			}
 		}
 	}
@@ -225,13 +258,15 @@ int parse_idl(IDL *idl, const char *s, unsigned int len) {
 				char key[4];
 				memset(&key, 0, sizeof(key));
 				strncpy(key, seg, 3);
-				char value[vlen + 1];
-				memset(&value, 0, sizeof(value));
-				strncpy(value, seg + 3, vlen);
-				if (!strncmp(key, "DBC", 3)) {
-					idl_resolve_sex((char *) &value);
+				// Copy to the heap because vlen is only limited by len.
+				char *value = idl_strndup(seg + 3, vlen);
+				if (value) {
+					if (!strncmp(key, "DBC", 3)) {
+						idl_resolve_sex(value);
+					}
+					idl_add(idl, capacity, key, value);
+					free(value);
 				}
-				idl_add(idl, key, value);
 			}
 			skip_subtype = p < end && *p == 0x0d;
 			s = p + 1;
